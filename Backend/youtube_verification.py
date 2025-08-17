@@ -1,349 +1,296 @@
 """
-AI-Powered YouTube Channel Verification System
-Uses image recognition to verify user subscription to YouTube channel
+YouTube Subscription Verification System
+AI-powered screenshot analysis to verify user subscriptions
 """
 
 import os
 import logging
-from typing import Dict, Any, Optional, Tuple
 import base64
-import io
+from typing import Dict, Any, Tuple, Optional
 from datetime import datetime
-
+from enum import Enum
 from PIL import Image
-import openai
-from anthropic import Anthropic
+import io
+import google.generativeai as genai
+from dotenv import load_dotenv
 
-from user_management import AuthorizationResult, user_manager
-
+load_dotenv()
 logger = logging.getLogger(__name__)
 
+class AuthorizationResult(str, Enum):
+    """YouTube verification results"""
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    INVALID_IMAGE = "invalid_image"
+    CHANNEL_NOT_FOUND = "channel_not_found"
+    NOT_SUBSCRIBED = "not_subscribed"
+    UNCLEAR_IMAGE = "unclear_image"
 
 class YouTubeVerificationAI:
-    """AI system for verifying YouTube channel subscription through screenshot analysis"""
-    
+    """AI-powered YouTube subscription verification"""
+
     def __init__(self):
-        """Initialize YouTube verification AI"""
-        self.anthropic_client = Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
-        self.openai_client = openai.OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
-        
-        # Get channel configuration from user manager
-        self.channel_config = user_manager.get_youtube_channel_info()
-        
-        # AI prompts for verification
-        self.verification_prompt = self._create_verification_prompt()
-        
-        logger.info("YouTube Verification AI initialized")
-    
-    def _create_verification_prompt(self) -> str:
-        """Create AI prompt for YouTube verification"""
-        channel_name = self.channel_config["channel_name"]
-        
-        return f"""
-You are an expert image analysis AI specialized in verifying YouTube channel subscriptions.
+        """Initialize the verification system"""
+        self.gemini_api_key = os.getenv("GEMINI_API_KEY")
+        if not self.gemini_api_key:
+            raise ValueError("GEMINI_API_KEY required for YouTube verification")
 
-Your task is to analyze a screenshot of a YouTube channel page and determine if the user is subscribed.
+        # Configure Gemini
+        genai.configure(api_key=self.gemini_api_key)
+        self.model = genai.GenerativeModel('gemini-1.5-flash')
 
-CHANNEL TO VERIFY:
-- Channel Name: "{channel_name}"
-- Expected URL pattern: youtube.com/@{channel_name.lower().replace(' ', '')}
-
-VERIFICATION CRITERIA:
-1. **Channel Identity**: Confirm this is the correct channel by checking:
-   - Channel name matches exactly: "{channel_name}"
-   - Channel handle: "@BilalSirbuland" is visible
-   - Channel URL contains: youtube.com/@BilalSirbuland
-   - Content description mentions: "TikTok Shop Mastery"
-
-2. **Subscription Status**: Look for subscription indicators:
-   - "SUBSCRIBED" button (gray/white with checkmark) - REQUIRED
-   - Bell notification icon next to subscribe button - PREFERRED
-   - User must be clearly subscribed, not just visiting the channel
-   - Subscriber count should be visible (around 104K+ subscribers)
-
-3. **Dynamic Subscriber Count**: Accept any subscriber count that is:
-   - 104,000 or higher (channel is growing)
-   - Displayed in format: "104K", "105K", "110K", etc.
-   - Do NOT reject if count is higher than expected - this is normal growth
-
-3. **Screenshot Authenticity**: Verify the screenshot shows:
-   - Genuine YouTube interface (correct fonts, colors, layout)
-   - No obvious editing or manipulation
-   - Clear, readable content
-   - Proper YouTube URL in address bar
-
-RESPONSE FORMAT:
-Respond with a JSON object containing:
-{{
-    "verification_result": "APPROVED" | "REJECTED",
-    "channel_found": true | false,
-    "channel_name_match": true | false,
-    "subscription_confirmed": true | false,
-    "confidence_score": 0.0-1.0,
-    "details": {{
-        "channel_name_detected": "detected name",
-        "subscription_indicators": ["list of indicators found"],
-        "issues_found": ["list of any issues"],
-        "screenshot_quality": "excellent" | "good" | "poor"
-    }},
-    "reasoning": "Detailed explanation of the verification decision"
-}}
-
-IMPORTANT RULES:
-- Only approve if ALL criteria are met with high confidence
-- Be strict about channel name matching (case-sensitive)
-- Reject if screenshot quality is too poor to verify
-- Reject if any signs of manipulation are detected
-- Require clear subscription indicators, not just channel visit
-
-Analyze the provided screenshot now.
-"""
-    
-    async def verify_subscription_screenshot(
-        self, 
-        image_data: bytes, 
-        uid: str
-    ) -> Tuple[AuthorizationResult, Dict[str, Any]]:
-        """
-        Verify YouTube subscription using screenshot analysis
-        
-        Args:
-            image_data: Screenshot image bytes
-            uid: User ID for logging
-            
-        Returns:
-            Tuple of (result, verification_details)
-        """
-        try:
-            # Validate image
-            if not self._validate_image(image_data):
-                return AuthorizationResult.INVALID_IMAGE, {
-                    "error": "Invalid image format or size",
-                    "timestamp": datetime.now().isoformat()
-                }
-            
-            # Convert image to base64 for AI analysis
-            image_base64 = base64.b64encode(image_data).decode('utf-8')
-            
-            # Analyze with AI (try Anthropic first, fallback to OpenAI)
-            verification_result = await self._analyze_with_anthropic(image_base64)
-            
-            if not verification_result:
-                verification_result = await self._analyze_with_openai(image_base64)
-            
-            if not verification_result:
-                return AuthorizationResult.REJECTED, {
-                    "error": "AI analysis failed",
-                    "timestamp": datetime.now().isoformat()
-                }
-            
-            # Process AI response
-            result, details = self._process_ai_response(verification_result)
-            
-            # Log verification attempt
-            logger.info(f"YouTube verification for {uid}: {result.value}")
-            logger.info(f"Verification details: {details}")
-            
-            return result, details
-            
-        except Exception as e:
-            logger.error(f"YouTube verification failed for {uid}: {e}")
-            return AuthorizationResult.REJECTED, {
-                "error": "Verification system error",
-                "timestamp": datetime.now().isoformat()
-            }
-    
-    def _validate_image(self, image_data: bytes) -> bool:
-        """Validate image format and size"""
-        try:
-            image = Image.open(io.BytesIO(image_data))
-            
-            # Check format
-            if image.format not in ['JPEG', 'PNG', 'WEBP']:
-                return False
-            
-            # Check size (should be reasonable screenshot size)
-            width, height = image.size
-            if width < 800 or height < 600:  # Too small
-                return False
-            if width > 4000 or height > 3000:  # Too large
-                return False
-            
-            # Check file size (max 10MB)
-            if len(image_data) > 10 * 1024 * 1024:
-                return False
-            
-            return True
-            
-        except Exception as e:
-            logger.error(f"Image validation failed: {e}")
-            return False
-    
-    async def _analyze_with_anthropic(self, image_base64: str) -> Optional[Dict[str, Any]]:
-        """Analyze screenshot using Anthropic Claude Vision"""
-        try:
-            response = self.anthropic_client.messages.create(
-                model="claude-3-5-sonnet-20241022",
-                max_tokens=1000,
-                messages=[
-                    {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": self.verification_prompt
-                            },
-                            {
-                                "type": "image",
-                                "source": {
-                                    "type": "base64",
-                                    "media_type": "image/jpeg",
-                                    "data": image_base64
-                                }
-                            }
-                        ]
-                    }
-                ]
-            )
-            
-            # Parse JSON response
-            import json
-            response_text = response.content[0].text
-            
-            # Extract JSON from response
-            json_start = response_text.find('{')
-            json_end = response_text.rfind('}') + 1
-            
-            if json_start >= 0 and json_end > json_start:
-                json_str = response_text[json_start:json_end]
-                return json.loads(json_str)
-            
-            return None
-            
-        except Exception as e:
-            logger.error(f"Anthropic analysis failed: {e}")
-            return None
-    
-    async def _analyze_with_openai(self, image_base64: str) -> Optional[Dict[str, Any]]:
-        """Analyze screenshot using OpenAI GPT-4 Vision (fallback)"""
-        try:
-            response = self.openai_client.chat.completions.create(
-                model="gpt-4-vision-preview",
-                messages=[
-                    {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": self.verification_prompt
-                            },
-                            {
-                                "type": "image_url",
-                                "image_url": {
-                                    "url": f"data:image/jpeg;base64,{image_base64}"
-                                }
-                            }
-                        ]
-                    }
-                ],
-                max_tokens=1000
-            )
-            
-            # Parse JSON response
-            import json
-            response_text = response.choices[0].message.content
-            
-            # Extract JSON from response
-            json_start = response_text.find('{')
-            json_end = response_text.rfind('}') + 1
-            
-            if json_start >= 0 and json_end > json_start:
-                json_str = response_text[json_start:json_end]
-                return json.loads(json_str)
-            
-            return None
-            
-        except Exception as e:
-            logger.error(f"OpenAI analysis failed: {e}")
-            return None
-    
-    def _process_ai_response(self, ai_response: Dict[str, Any]) -> Tuple[AuthorizationResult, Dict[str, Any]]:
-        """Process AI analysis response and determine final result"""
-        try:
-            verification_result = ai_response.get("verification_result", "REJECTED")
-            channel_found = ai_response.get("channel_found", False)
-            channel_name_match = ai_response.get("channel_name_match", False)
-            subscription_confirmed = ai_response.get("subscription_confirmed", False)
-            confidence_score = ai_response.get("confidence_score", 0.0)
-            
-            details = {
-                "ai_response": ai_response,
-                "timestamp": datetime.now().isoformat(),
-                "channel_config": self.channel_config,
-                "verification_summary": {
-                    "channel_found": channel_found,
-                    "channel_name_match": channel_name_match,
-                    "subscription_confirmed": subscription_confirmed,
-                    "confidence_score": confidence_score
-                }
-            }
-            
-            # Determine final result based on AI analysis
-            if verification_result == "APPROVED" and confidence_score >= 0.8:
-                if channel_found and channel_name_match and subscription_confirmed:
-                    return AuthorizationResult.APPROVED, details
-            
-            # Determine specific rejection reason
-            if not channel_found:
-                return AuthorizationResult.CHANNEL_NOT_FOUND, details
-            elif not subscription_confirmed:
-                return AuthorizationResult.NOT_SUBSCRIBED, details
-            else:
-                return AuthorizationResult.REJECTED, details
-                
-        except Exception as e:
-            logger.error(f"Failed to process AI response: {e}")
-            return AuthorizationResult.REJECTED, {
-                "error": "Failed to process AI response",
-                "timestamp": datetime.now().isoformat()
-            }
-    
-    async def get_verification_instructions(self) -> Dict[str, Any]:
-        """Get instructions for users on how to take verification screenshot"""
-        channel_config = self.channel_config
-        
-        return {
-            "channel_info": {
-                "name": channel_config["channel_name"],
-                "url": channel_config["channel_url"],
-                "profile_image": channel_config["profile_image_url"]
-            },
-            "instructions": [
-                f"1. Visit our YouTube channel: {channel_config['channel_url']}",
-                "2. Click the SUBSCRIBE button if you haven't already",
-                "3. Make sure the button shows 'SUBSCRIBED' (gray/white with checkmark)",
-                "4. Take a full screenshot of the channel page showing:",
-                "   - Channel name and profile picture",
-                "   - SUBSCRIBED button clearly visible",
-                "   - YouTube URL in the address bar",
-                "5. Upload the screenshot below for verification"
-            ],
-            "screenshot_requirements": [
-                "Full browser window screenshot (not cropped)",
-                "Clear and readable text",
-                "No editing or manipulation",
-                "JPEG, PNG, or WebP format",
-                "Maximum 10MB file size",
-                "Minimum 800x600 resolution"
-            ],
-            "common_issues": [
-                "Screenshot too blurry or small",
-                "Wrong channel (check the channel name carefully)",
-                "Not subscribed (button shows 'SUBSCRIBE' instead of 'SUBSCRIBED')",
-                "Cropped screenshot missing important details"
+        # Your YouTube channel configuration
+        self.channel_config = {
+            "channel_name": "Bilal Sirbuland",
+            "channel_handle": "@BilalSirbuland",
+            "channel_url": "https://www.youtube.com/@BilalSirbuland",
+            "expected_subscriber_count": "104K",
+            "verification_elements": [
+                "Channel name: Bilal Sirbuland",
+                "Handle: @BilalSirbuland",
+                "Subscribed button (should show subscribed status)",
+                "Bell notification icon",
+                "Subscriber count around 104K+",
+                "TikTok Shop related content in video titles"
             ]
         }
 
+        logger.info("YouTube Verification AI initialized")
 
-# Global verification AI instance
+    async def verify_subscription_screenshot(
+        self,
+        screenshot_data: bytes,
+        user_id: str
+    ) -> Tuple[AuthorizationResult, Dict[str, Any]]:
+        """
+        Verify YouTube subscription using AI screenshot analysis
+
+        Args:
+            screenshot_data: Raw image bytes
+            user_id: User identifier for logging
+
+        Returns:
+            Tuple of (result, details)
+        """
+        try:
+            logger.info(f"Starting YouTube verification for user: {user_id}")
+
+            # Validate image
+            try:
+                image = Image.open(io.BytesIO(screenshot_data))
+                if image.size[0] < 300 or image.size[1] < 200:
+                    return AuthorizationResult.INVALID_IMAGE, {
+                        "reason": "Image too small",
+                        "message": "Please provide a larger, clearer screenshot"
+                    }
+            except Exception as e:
+                logger.error(f"Image validation failed: {e}")
+                return AuthorizationResult.INVALID_IMAGE, {
+                    "reason": "Invalid image format",
+                    "message": "Please provide a valid image file"
+                }
+
+            # Convert to base64 for Gemini
+            image_base64 = base64.b64encode(screenshot_data).decode()
+
+            # Create AI verification prompt
+            verification_prompt = f"""
+            You are an expert YouTube verification system. Analyze this screenshot to verify if the user is subscribed to the YouTube channel "{self.channel_config['channel_name']}" (@BilalSirbuland).
+
+            REQUIRED VERIFICATION CRITERIA:
+            1. Channel name must be "Bilal Sirbuland" or show handle "@BilalSirbuland"
+            2. Must show "Subscribed" button (not "Subscribe") - this is CRITICAL
+            3. Should show subscriber count around {self.channel_config['expected_subscriber_count']} or higher
+            4. Should show bell notification icon (ideally enabled)
+            5. Content should be related to TikTok Shop, e-commerce, or business
+
+            ANALYSIS INSTRUCTIONS:
+            - Look carefully for the "Subscribed" button vs "Subscribe" button
+            - Check if this is actually the correct channel (Bilal Sirbuland)
+            - Verify the subscriber count is reasonable (100K+ range)
+            - Check for TikTok Shop related content in video titles/descriptions
+
+            Return your analysis in this JSON format:
+            {{
+                "verification_result": "APPROVED" | "REJECTED",
+                "confidence_score": 0.0-1.0,
+                "findings": {{
+                    "channel_name_match": true/false,
+                    "subscribed_status": true/false,
+                    "subscriber_count_visible": true/false,
+                    "subscriber_count_value": "extracted value or null",
+                    "bell_notification": true/false,
+                    "tiktok_content_visible": true/false
+                }},
+                "issues": ["list of any issues found"],
+                "reason": "detailed explanation of decision",
+                "suggestions": ["what user should do if rejected"]
+            }}
+
+            Be strict but fair. The subscription status is the most important criteria.
+            """
+
+            # Analyze with Gemini
+            response = self.model.generate_content([
+                verification_prompt,
+                {
+                    "mime_type": "image/jpeg",
+                    "data": image_base64
+                }
+            ])
+
+            # Parse AI response
+            ai_analysis = self._parse_ai_response(response.text)
+
+            # Make final decision
+            result, details = self._make_verification_decision(ai_analysis, user_id)
+
+            # Log verification attempt
+            await self._log_verification_attempt(user_id, result, ai_analysis)
+
+            return result, details
+
+        except Exception as e:
+            logger.error(f"YouTube verification failed: {str(e)}")
+            return AuthorizationResult.REJECTED, {
+                "reason": "verification_error",
+                "message": "Verification system error. Please try again.",
+                "error": str(e)
+            }
+
+    def _parse_ai_response(self, ai_text: str) -> Dict[str, Any]:
+        """Parse AI response text to extract JSON"""
+        try:
+            # Try to extract JSON from the response
+            import json
+
+            # Find JSON in the response
+            start_idx = ai_text.find('{')
+            end_idx = ai_text.rfind('}') + 1
+
+            if start_idx != -1 and end_idx != -1:
+                json_str = ai_text[start_idx:end_idx]
+                return json.loads(json_str)
+            else:
+                logger.warning("No JSON found in AI response")
+                return {"verification_result": "REJECTED", "reason": "AI response parsing failed"}
+
+        except Exception as e:
+            logger.error(f"Failed to parse AI response: {e}")
+            return {"verification_result": "REJECTED", "reason": "AI response parsing failed"}
+
+    def _make_verification_decision(
+        self,
+        ai_analysis: Dict[str, Any],
+        user_id: str
+    ) -> Tuple[AuthorizationResult, Dict[str, Any]]:
+        """Make final verification decision based on AI analysis"""
+
+        try:
+            verification_result = ai_analysis.get("verification_result", "REJECTED")
+            confidence = ai_analysis.get("confidence_score", 0.0)
+            findings = ai_analysis.get("findings", {})
+
+            # Check critical criteria
+            channel_match = findings.get("channel_name_match", False)
+            subscribed = findings.get("subscribed_status", False)
+
+            if verification_result == "APPROVED" and channel_match and subscribed and confidence >= 0.7:
+                return AuthorizationResult.APPROVED, {
+                    "reason": "subscription_verified",
+                    "message": "YouTube subscription successfully verified!",
+                    "confidence": confidence,
+                    "findings": findings,
+                    "ai_analysis": ai_analysis
+                }
+
+            # Determine specific rejection reason
+            if not channel_match:
+                return AuthorizationResult.CHANNEL_NOT_FOUND, {
+                    "reason": "wrong_channel",
+                    "message": f"Please subscribe to {self.channel_config['channel_name']} channel",
+                    "correct_url": self.channel_config["channel_url"],
+                    "findings": findings
+                }
+
+            if not subscribed:
+                return AuthorizationResult.NOT_SUBSCRIBED, {
+                    "reason": "not_subscribed",
+                    "message": "Please subscribe to the channel and take a new screenshot",
+                    "channel_url": self.channel_config["channel_url"],
+                    "findings": findings
+                }
+
+            if confidence < 0.7:
+                return AuthorizationResult.UNCLEAR_IMAGE, {
+                    "reason": "unclear_screenshot",
+                    "message": "Screenshot unclear. Please provide a clearer image",
+                    "suggestions": [
+                        "Take screenshot in good lighting",
+                        "Ensure subscription status is clearly visible",
+                        "Include channel name and subscriber count"
+                    ],
+                    "findings": findings
+                }
+
+            return AuthorizationResult.REJECTED, {
+                "reason": "verification_failed",
+                "message": "Verification failed. Please check your subscription and try again.",
+                "ai_analysis": ai_analysis
+            }
+
+        except Exception as e:
+            logger.error(f"Decision making failed: {e}")
+            return AuthorizationResult.REJECTED, {
+                "reason": "decision_error",
+                "message": "Verification system error"
+            }
+
+    async def _log_verification_attempt(
+        self,
+        user_id: str,
+        result: AuthorizationResult,
+        ai_analysis: Dict[str, Any]
+    ):
+        """Log verification attempt for monitoring"""
+        try:
+            log_entry = {
+                "user_id": user_id,
+                "timestamp": datetime.now().isoformat(),
+                "result": result.value,
+                "confidence": ai_analysis.get("confidence_score", 0.0),
+                "findings": ai_analysis.get("findings", {}),
+                "reason": ai_analysis.get("reason", "")
+            }
+
+            logger.info(f"YouTube verification logged: {log_entry}")
+
+            # In production, store in database for analytics
+
+        except Exception as e:
+            logger.error(f"Failed to log verification: {e}")
+
+    async def get_verification_instructions(self) -> Dict[str, Any]:
+        """Get detailed verification instructions for users"""
+        return {
+            "channel_info": self.channel_config,
+            "instructions": [
+                f"1. Visit {self.channel_config['channel_url']}",
+                "2. Click the Subscribe button and enable notifications (bell icon)",
+                "3. Take a clear screenshot showing:",
+                "   - Channel name (Bilal Sirbuland)",
+                "   - Subscribed button (not Subscribe)",
+                "   - Subscriber count",
+                "   - Bell notification icon",
+                "4. Upload the screenshot for verification"
+            ],
+            "tips": [
+                "Use good lighting for clear screenshots",
+                "Include the full channel header in your screenshot",
+                "Make sure the subscription status is clearly visible",
+                "Ensure your browser is not in incognito mode"
+            ]
+        }
+
+# Global instance
 youtube_verification_ai = YouTubeVerificationAI()

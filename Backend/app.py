@@ -1,3 +1,4 @@
+
 import os
 import asyncio
 import json
@@ -10,17 +11,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
-from langchain_mcp_adapters.client import MultiServerMCPClient
-from langchain.chat_models import init_chat_model
-from langgraph.prebuilt import create_react_agent
-from langgraph_supervisor import create_supervisor
-from langchain_core.messages import convert_to_messages, HumanMessage, AIMessage
-from firebase_admin import credentials, initialize_app, auth, firestore, storage
 import firebase_admin
+from firebase_admin import credentials, firestore, auth
 import base64
 from PIL import Image
 import io
-import re
+import google.generativeai as genai
+from anthropic import Anthropic
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -29,1695 +26,656 @@ logger = logging.getLogger(__name__)
 # Load environment variables
 load_dotenv()
 
-# Import new components
-from api_key_management import APIKeyManager
-from product_analysis_tools import ProductAnalysisTools
-from bright_data_integration import BrightDataMCPIntegration
-from specialized_agents import AgentOrchestrator
-from conversational_rag_system import ConversationalRAGSystem, ConversationContext
-
 # Initialize Firebase
 try:
     if not firebase_admin._apps:
-        cred = credentials.Certificate(os.getenv("FIREBASE_CREDENTIALS_PATH", "firebase-credentials.json"))
-        initialize_app(cred)
+        cred = credentials.Certificate("firebase-credentials.json")
+        firebase_admin.initialize_app(cred)
     db = firestore.client()
     logger.info("✅ Firebase initialized successfully")
 except Exception as e:
-    logger.warning(f"⚠️  Firebase initialization failed: {e}")
-    logger.info("🔄 Running in development mode without Firebase authentication")
-    db = None  # Set to None for development mode
+    logger.warning(f"⚠️ Firebase initialization failed: {e}")
+    db = None
+
+# Initialize AI providers
+genai.configure(api_key=os.getenv("GEMINI_API_KEY"))
+anthropic_client = Anthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
 
 # FastAPI app
 app = FastAPI(
-    title="E-commerce Product Research SaaS",
-    description="AI-powered e-commerce product research platform with multi-platform analysis",
-    version="1.0.0"
+    title="TikTok Analytics Pro - Complete System",
+    description="YouTube verification + TikTok learning + Product research platform",
+    version="2.0.0"
 )
 
 # CORS middleware
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # Configure for production
+    allow_origins=["*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# OAuth2 for token-based authentication
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="login")
+# YouTube Channel Configuration
+YOUTUBE_CHANNEL_CONFIG = {
+    "channel_name": "Bilal Sirbuland",
+    "channel_url": "https://www.youtube.com/@bilalsirbuland",
+    "channel_id": "UCxxxxxxxxxxxxxxxxxxxxx",  # Replace with actual channel ID
+    "required_subscription": True,
+    "verification_text": "Subscribed"
+}
+
+# User States
+class UserState:
+    PENDING = "pending"
+    VERIFIED = "verified"
+    DEMO_MODE = "demo_mode"
+    API_CONFIGURED = "api_configured"
+    ACTIVE = "active"
 
 # Pydantic models
-class User(BaseModel):
-    email: str = Field(..., description="User email address")
-    bright_data_api_key: str = Field(..., description="Bright Data API key")
-    openai_api_key: str = Field(..., description="OpenAI API key")
+class UserRegistration(BaseModel):
+    email: str
+    password: str
+    full_name: str
 
-class ChatRequest(BaseModel):
-    tool: str = Field(..., description="Tool identifier")
-    message: str = Field(..., description="User message")
-    context: Optional[Dict[str, Any]] = Field(None, description="Additional context")
+class YouTubeVerification(BaseModel):
+    screenshot_base64: str
+    channel_url: str
 
-class ImageVerification(BaseModel):
-    youtube_url: str = Field(..., description="YouTube channel URL")
-    screenshot_data: str = Field(..., description="Base64 encoded screenshot")
+class APIConfiguration(BaseModel):
+    demo_mode: bool = True
+    anthropic_api_key: Optional[str] = None
+    bright_data_api_key: Optional[str] = None
+    openai_api_key: Optional[str] = None
 
-class ResearchRequest(BaseModel):
-    tool: str = Field(..., description="Tool identifier")
-    filters: Optional[Dict[str, Any]] = Field(None, description="Research filters") 
+class ChatMessage(BaseModel):
+    message: str
+    service: str  # "tiktok_learning" or "product_research"
+    context: Optional[Dict[str, Any]] = None
 
-# Dependency to verify user and get Firestore data
-async def get_current_user(token: str = Depends(oauth2_scheme)) -> Dict[str, Any]:
-    try:
-        decoded = auth.verify_id_token(token)
-        user_id = decoded["uid"]
+class ProductResearchRequest(BaseModel):
+    tool: str  # "best_sellers", "market_gap", "find_trends"
+    platform: str  # "amazon", "tiktok_shop", etc.
+    country: str
+    query: str
+    filters: Optional[Dict[str, Any]] = None
 
-        # Create or update user profile using new user management system
-        user_profile = await user_manager.create_user_profile(decoded)
+# User Management
+class UserManager:
+    def __init__(self):
+        self.db = db
 
-        # Check user access permissions
-        access_check = await user_manager.check_user_access(user_id)
-
-        # Add access information to user data
+    async def create_user(self, email: str, uid: str, full_name: str) -> Dict[str, Any]:
+        """Create new user in pending state"""
         user_data = {
-            "uid": user_id,
-            "email": decoded["email"],
-            "profile": user_profile.__dict__,
-            "access": access_check
+            "email": email,
+            "uid": uid,
+            "full_name": full_name,
+            "state": UserState.PENDING,
+            "created_at": datetime.now(),
+            "youtube_verified": False,
+            "api_configured": False,
+            "demo_tokens_used": 0,
+            "demo_tokens_limit": 100
         }
-
+        
+        if self.db:
+            self.db.collection("users").document(uid).set(user_data)
+        
         return user_data
 
-    except Exception as e:
-        logger.error(f"Authentication error: {str(e)}")
-        raise HTTPException(status_code=401, detail="Authentication failed")
+    async def get_user(self, uid: str) -> Optional[Dict[str, Any]]:
+        """Get user by UID"""
+        if not self.db:
+            return None
+        
+        doc = self.db.collection("users").document(uid).get()
+        return doc.to_dict() if doc.exists else None
 
-
-# Dependency for endpoints that require full access (authorized + API configured)
-async def get_authorized_user(user_data: Dict = Depends(get_current_user)) -> Dict[str, Any]:
-    """Dependency that requires user to be fully authorized and have APIs configured"""
-    access = user_data.get("access", {})
-
-    if not access.get("has_access"):
-        reason = access.get("reason", "unknown")
-        action = access.get("requires_action", "contact_support")
-
-        if reason == "authorization_pending":
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "error": "Authorization required",
-                    "message": "Please complete YouTube channel verification",
-                    "action": "youtube_verification"
-                }
-            )
-        elif reason == "api_configuration_needed":
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "error": "API configuration required",
-                    "message": "Please configure your API keys",
-                    "action": "configure_apis"
-                }
-            )
-        else:
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "error": "Access denied",
-                    "message": f"Account status: {reason}",
-                    "action": action
-                }
-            )
-
-    return user_data
-
-# Initialize Bright Data client
-async def get_bright_data_client(api_key: str) -> MultiServerMCPClient:
-    return MultiServerMCPClient(
-        {
-            "bright_data": {
-                "command": "npx",
-                "args": ["@brightdata/mcp"],
-                "env": {
-                    "API_TOKEN": api_key,
-                    "WEB_UNLOCKER_ZONE": os.getenv("WEB_UNLOCKER_ZONE", "unblocker"),
-                    "BROWSER_ZONE": os.getenv("BROWSER_ZONE", "scraping_browser")
-                },
-                "transport": "stdio",
-            }
-        }
-    )
-
-# Tool configuration with enhanced prompts
-TOOL_CONFIG = {
-    "global-research": {
-        "platform": "global",
-        "tools": [
-            "web_data_amazon_product_search", "web_data_walmart_product", 
-            "web_data_ebay_product", "web_data_homedepot_products", 
-            "web_data_zara_products", "web_data_etsy_products",
-            "web_data_bestbuy_products", "web_data_tiktok_shop"
-        ],
-        "prompt": """You are a global e-commerce research analyst. Use all available tools to:
-        - Aggregate best-selling products across platforms
-        - Identify product gaps (products on one platform but not others)
-        - Rank categories by sales, profitability, and competition
-        - Analyze cross-platform trends and opportunities
+    async def update_user_state(self, uid: str, new_state: str, additional_data: Dict = None) -> bool:
+        """Update user state"""
+        if not self.db:
+            return False
         
-        Return JSON with: 
-        - product_list: [name, category, platform, price, sales, sellers, reviews, gap_status]
-        - category_rankings: [name, total_sales, avg_profitability, avg_competition, top_products, gap_opportunities]
-        - trends: [trend_name, description, platforms_affected, opportunity_score]
-        - metadata: {sort_options: [profitability, demand, competition], filter_options: [platform, category, gap_status]}"""
-    },
-    "product-gap-finder": {
-        "platform": "global",
-        "tools": [
-            "web_data_amazon_product_search", "web_data_walmart_product", 
-            "web_data_ebay_product", "web_data_homedepot_products", 
-            "web_data_zara_products", "web_data_etsy_products",
-            "web_data_bestbuy_products", "web_data_tiktok_shop"
-        ],
-        "prompt": """You are a product gap analyst. Use all available tools to:
-        - Identify products selling well on one platform but absent or underperforming on others
-        - Calculate gap opportunity scores based on demand and competition
-        - Provide detailed gap analysis with cross-platform comparisons
+        update_data = {"state": new_state, "updated_at": datetime.now()}
+        if additional_data:
+            update_data.update(additional_data)
         
-        Return JSON with:
-        - product_list: [name, category, platform, price, sales, sellers, reviews, gap_status, gap_opportunity_score]
-        - gap_analysis: [gap_type, source_platform, target_platforms, opportunity_score, estimated_profit]
-        - recommendations: [action, platform, reasoning, expected_outcome]"""
-    },
-    "amazon-best-sellers": {
-        "platform": "amazon",
-        "tools": ["web_data_amazon_product_search"],
-        "prompt": """You are an Amazon research analyst. Use web_data_amazon_product_search to:
-        - Identify best-selling products (high sales volume, positive reviews)
-        - Find low-competition products (<10 sellers, <500 reviews)
-        - Identify high-profit products (3x markup after 30% fees, 20% costs)
-        - Analyze Amazon-specific trends and opportunities
-        
-        Return JSON with:
-        - product_list: [name, category, price, sales, sellers, reviews, profitability_score, competition_score, demand_score]
-        - top_categories: [name, total_sales, avg_profitability, avg_competition, top_products]
-        - amazon_trends: [trend_name, description, affected_categories, opportunity_score]"""
-    },
-    "amazon-product-gaps": {
-        "platform": "amazon",
-        "tools": [
-            "web_data_amazon_product_search", "web_data_walmart_product", 
-            "web_data_ebay_product", "web_data_homedepot_products", 
-            "web_data_zara_products", "web_data_etsy_products",
-            "web_data_bestbuy_products", "web_data_tiktok_shop"
-        ],
-        "prompt": """You are an Amazon gap analyst. Use web_data_amazon_product_search and other tools to:
-        - Identify products selling well on Amazon but absent or underperforming on other platforms
-        - Find products on other platforms that could succeed on Amazon
-        - Calculate cross-platform opportunity scores
-        
-        Return JSON with:
-        - product_list: [name, category, platform, price, sales, sellers, reviews, gap_status, amazon_opportunity_score]
-        - amazon_gaps: [product_name, missing_on_amazon, source_platform, opportunity_score]
-        - recommendations: [action, product, platform, reasoning]"""
-    },
-    "ebay-best-sellers": {
-        "platform": "ebay",
-        "tools": ["web_data_ebay_product"],
-        "prompt": """You are an eBay research analyst. Use web_data_ebay_product to:
-        - Identify best-selling products (high sales volume, positive reviews)
-        - Find low-competition products (<10 sellers, <500 reviews)
-        - Identify high-profit products (3x markup after 30% fees, 20% costs)
-        - Analyze eBay-specific trends and auction dynamics
-        
-        Return JSON with:
-        - product_list: [name, category, price, sales, sellers, reviews, profitability_score, competition_score, demand_score]
-        - top_categories: [name, total_sales, avg_profitability, avg_competition, top_products]
-        - ebay_trends: [trend_name, description, affected_categories, opportunity_score]"""
-    },
-    "walmart-best-sellers": {
-        "platform": "walmart",
-        "tools": ["web_data_walmart_product"],
-        "prompt": """You are a Walmart research analyst. Use web_data_walmart_product to:
-        - Identify best-selling products (high sales volume, positive reviews)
-        - Find low-competition products (<10 sellers, <500 reviews)
-        - Identify high-profit products (3x markup after 30% fees, 20% costs)
-        - Analyze Walmart-specific trends and retail dynamics
-        
-        Return JSON with:
-        - product_list: [name, category, price, sales, sellers, reviews, profitability_score, competition_score, demand_score]
-        - top_categories: [name, total_sales, avg_profitability, avg_competition, top_products]
-        - walmart_trends: [trend_name, description, affected_categories, opportunity_score]"""
-    },
-    "homedepot-best-sellers": {
-        "platform": "homedepot",
-        "tools": ["web_data_homedepot_products"],
-        "prompt": """You are a Home Depot research analyst. Use web_data_homedepot_products to:
-        - Identify best-selling products (high sales volume, positive reviews)
-        - Find low-competition products (<10 sellers, <500 reviews)
-        - Identify high-profit products (3x markup after 30% fees, 20% costs)
-        - Analyze Home Depot-specific trends and DIY market dynamics
-        
-        Return JSON with:
-        - product_list: [name, category, price, sales, sellers, reviews, profitability_score, competition_score, demand_score]
-        - top_categories: [name, total_sales, avg_profitability, avg_competition, top_products]
-        - homedepot_trends: [trend_name, description, affected_categories, opportunity_score]"""
-    },
-    "zara-best-sellers": {
-        "platform": "zara",
-        "tools": ["web_data_zara_products"],
-        "prompt": """You are a Zara research analyst. Use web_data_zara_products to:
-        - Identify best-selling products (high sales volume, positive reviews)
-        - Find low-competition products (<10 sellers, <500 reviews)
-        - Identify high-profit products (3x markup after 30% fees, 20% costs)
-        - Analyze Zara-specific trends and fashion market dynamics
-        
-        Return JSON with:
-        - product_list: [name, category, price, sales, sellers, reviews, profitability_score, competition_score, demand_score]
-        - top_categories: [name, total_sales, avg_profitability, avg_competition, top_products]
-        - zara_trends: [trend_name, description, affected_categories, opportunity_score]"""
-    },
-    "etsy-best-sellers": {
-        "platform": "etsy",
-        "tools": ["web_data_etsy_products"],
-        "prompt": """You are an Etsy research analyst. Use web_data_etsy_products to:
-        - Identify best-selling products (high sales volume, positive reviews)
-        - Find low-competition products (<10 sellers, <500 reviews)
-        - Identify high-profit products (3x markup after 30% fees, 20% costs)
-        - Analyze Etsy-specific trends and handmade market dynamics
-        
-        Return JSON with:
-        - product_list: [name, category, price, sales, sellers, reviews, profitability_score, competition_score, demand_score]
-        - top_categories: [name, total_sales, avg_profitability, avg_competition, top_products]
-        - etsy_trends: [trend_name, description, affected_categories, opportunity_score]"""
-    },
-    "bestbuy-best-sellers": {
-        "platform": "bestbuy",
-        "tools": ["web_data_bestbuy_products"],
-        "prompt": """You are a Best Buy research analyst. Use web_data_bestbuy_products to:
-        - Identify best-selling products (high sales volume, positive reviews)
-        - Find low-competition products (<10 sellers, <500 reviews)
-        - Identify high-profit products (3x markup after 30% fees, 20% costs)
-        - Analyze Best Buy-specific trends and electronics market dynamics
-        
-        Return JSON with:
-        - product_list: [name, category, price, sales, sellers, reviews, profitability_score, competition_score, demand_score]
-        - top_categories: [name, total_sales, avg_profitability, avg_competition, top_products]
-        - bestbuy_trends: [trend_name, description, affected_categories, opportunity_score]"""
-    },
-    "tiktok-best-sellers": {
-        "platform": "tiktok",
-        "tools": ["web_data_tiktok_shop"],
-        "prompt": """You are a TikTok Shop research analyst. Use web_data_tiktok_shop to:
-        - Identify best-selling products (high sales volume, positive reviews)
-        - Find low-competition products (<10 sellers, <500 reviews)
-        - Identify high-profit products (3x markup after 30% fees, 20% costs)
-        - Analyze TikTok-specific trends and viral product dynamics
-        
-        Return JSON with:
-        - product_list: [name, category, price, sales, sellers, reviews, profitability_score, competition_score, demand_score]
-        - top_categories: [name, total_sales, avg_profitability, avg_competition, top_products]
-        - tiktok_trends: [trend_name, description, affected_categories, opportunity_score]"""
-    },
-    "tiktok-learning": {
-        "platform": "tiktok",
-        "tools": ["web_data_tiktok_shop"],
-        "prompt": """You are a TikTok learning chatbot with RAG, fine-tuned on TikTok Shop data and e-commerce trends. 
-        Use web_data_tiktok_shop and RAG context to answer questions about:
-        - Trending products and viral marketing strategies
-        - TikTok Shop optimization techniques
-        - E-commerce trends and consumer behavior
-        - Product research and validation methods
-        - Cross-platform selling strategies
-        
-        Return JSON with:
-        - answer: Detailed response with actionable insights
-        - sources: [source_name, relevance_score, key_insights]
-        - recommendations: [action, reasoning, expected_outcome]
-        - related_topics: [topic_name, description, relevance_score]"""
-    }
-} 
-
-# Image recognition for YouTube subscription verification
-async def verify_youtube_subscription(youtube_url: str, screenshot_data: str) -> bool:
-    try:
-        logger.info(f"Verifying YouTube subscription for URL: {youtube_url}")
-        
-        # Decode base64 image
-        image_data = base64.b64decode(screenshot_data.split(',')[1] if ',' in screenshot_data else screenshot_data)
-        image = Image.open(io.BytesIO(image_data))
-        
-        # TODO: Replace with Google Cloud Vision API
-        # For now, implement basic image analysis
-        # This is a placeholder - replace with actual Google Cloud Vision implementation
-        
-        # Mock verification logic
-        # In production, use Google Cloud Vision to:
-        # 1. Extract text from image
-        # 2. Verify channel name matches expected channel
-        # 3. Check for "Subscribed" status
-        
-        # Placeholder verification
+        self.db.collection("users").document(uid).update(update_data)
         return True
+
+user_manager = UserManager()
+
+# YouTube Verification AI
+class YouTubeVerificationAI:
+    def __init__(self):
+        self.model = genai.GenerativeModel('gemini-1.5-flash')
+
+    async def verify_screenshot(self, screenshot_base64: str, channel_url: str) -> Dict[str, Any]:
+        """Verify YouTube subscription screenshot using Gemini Vision"""
+        try:
+            # Decode image
+            image_data = base64.b64decode(screenshot_base64.split(',')[1] if ',' in screenshot_base64 else screenshot_base64)
+            image = Image.open(io.BytesIO(image_data))
+
+            # Prepare verification prompt
+            prompt = f"""
+            Analyze this YouTube screenshot to verify subscription to the channel: {YOUTUBE_CHANNEL_CONFIG['channel_name']}
+
+            Check for:
+            1. Channel name matches: "{YOUTUBE_CHANNEL_CONFIG['channel_name']}"
+            2. "Subscribed" button or text is visible
+            3. Channel URL matches pattern: {YOUTUBE_CHANNEL_CONFIG['channel_url']}
+            4. Screenshot appears authentic (not edited)
+
+            Respond in JSON format:
+            {{
+                "verified": true/false,
+                "confidence": 0.0-1.0,
+                "details": {{
+                    "channel_name_found": true/false,
+                    "subscribed_status": true/false,
+                    "url_matches": true/false,
+                    "authentic": true/false
+                }},
+                "reasoning": "explanation of decision"
+            }}
+            """
+
+            # Send to Gemini
+            response = self.model.generate_content([prompt, image])
+            
+            # Parse response
+            try:
+                result = json.loads(response.text)
+                return result
+            except json.JSONDecodeError:
+                # Fallback parsing
+                return {
+                    "verified": "verified" in response.text.lower() and "true" in response.text.lower(),
+                    "confidence": 0.7,
+                    "details": {"ai_parsing": "fallback"},
+                    "reasoning": response.text
+                }
+
+        except Exception as e:
+            logger.error(f"YouTube verification error: {e}")
+            return {
+                "verified": False,
+                "confidence": 0.0,
+                "details": {"error": str(e)},
+                "reasoning": "Verification failed due to technical error"
+            }
+
+youtube_verifier = YouTubeVerificationAI()
+
+# TikTok Learning Service (FREE - uses owner's Gemini API)
+class TikTokLearningService:
+    def __init__(self):
+        self.model = genai.GenerativeModel('gemini-1.5-pro')
+        self.knowledge_base = self._load_knowledge_base()
+
+    def _load_knowledge_base(self) -> str:
+        """Load TikTok Shop knowledge from various sources"""
+        return """
+        TikTok Shop Knowledge Base:
         
-    except Exception as e:
-        logger.error(f"Image verification error: {str(e)}")
-        return False
+        1. PRODUCT HUNTING:
+        - Research trending products using TikTok's Creative Center
+        - Analyze competitor stores and bestsellers
+        - Use keyword research tools for product discovery
+        - Check product validation metrics (engagement, views, sales)
+        
+        2. COMPLIANCE & POLICIES:
+        - Follow TikTok Shop seller policies strictly
+        - Ensure product listings meet quality standards
+        - Avoid restricted categories and banned products
+        - Maintain seller performance metrics
+        
+        3. ACCOUNT REINSTATEMENT:
+        - Submit proper appeals with documentation
+        - Address policy violations specifically
+        - Provide proof of corrective actions
+        - Follow up systematically with support
+        
+        4. MARKETING STRATEGIES:
+        - Create engaging video content showcasing products
+        - Use trending sounds and hashtags
+        - Collaborate with micro-influencers
+        - Optimize posting times for target audience
+        
+        5. GROWTH TACTICS:
+        - Focus on organic reach through quality content
+        - Engage authentically with community
+        - Cross-promote on other social platforms
+        - Analyze performance metrics and adjust strategy
+        """
 
-# Pretty print messages for LangGraph
-def pretty_print_messages(update, last_message=False):
-    messages = []
-    is_subgraph = False
-    if isinstance(update, tuple):
-        ns, update = update
-        if len(ns) == 0:
-            return messages
-        is_subgraph = True
-    for node_name, node_update in update.items():
-        node_messages = convert_to_messages(node_update["messages"])
-        if last_message:
-            node_messages = node_messages[-1:]
-        for m in node_messages:
-            messages.append({"node": node_name, "content": m.content})
-    return messages
+    async def chat(self, message: str, user_id: str) -> Dict[str, Any]:
+        """Handle TikTok learning chat - FREE service"""
+        try:
+            # Increment usage (for monitoring, not limiting)
+            if db:
+                db.collection("usage").document(f"tiktok_learning_{user_id}").set({
+                    "last_used": datetime.now(),
+                    "message_count": firestore.Increment(1)
+                }, merge=True)
 
-# LangGraph agent system for a specific tool
-async def run_tool_agent(tool: str, query: str, user_data: Dict[str, Any]) -> Dict[str, Any]:
-    config = TOOL_CONFIG.get(tool)
-    if not config:
-        raise HTTPException(status_code=400, detail="Invalid tool")
+            # Generate response using owner's Gemini API
+            prompt = f"""
+            You are an expert TikTok Shop consultant with deep knowledge of e-commerce, social media marketing, and TikTok platform specifics.
+
+            Knowledge Base Context:
+            {self.knowledge_base}
+
+            User Question: {message}
+
+            Provide a comprehensive, actionable response that includes:
+            1. Direct answer to the question
+            2. Step-by-step guidance if applicable
+            3. Best practices and tips
+            4. Potential pitfalls to avoid
+            5. Related strategies or tools
+
+            Respond in a friendly, professional tone with practical advice.
+            """
+
+            response = self.model.generate_content(prompt)
+
+            return {
+                "response": response.text,
+                "service": "tiktok_learning",
+                "cost_to_user": "FREE",
+                "powered_by": "Bilal Sirbuland's Gemini API",
+                "sources": ["TikTok Shop Knowledge Base", "Expert Consultation"],
+                "confidence": 0.9
+            }
+
+        except Exception as e:
+            logger.error(f"TikTok learning error: {e}")
+            return {
+                "response": "I apologize, but I'm having trouble processing your request. Please try again.",
+                "error": str(e),
+                "service": "tiktok_learning"
+            }
+
+tiktok_service = TikTokLearningService()
+
+# Product Research Service (PAID - uses user's APIs)
+class ProductResearchService:
+    def __init__(self):
+        self.supported_platforms = ["amazon", "ebay", "walmart", "tiktok_shop", "aliexpress"]
+        self.supported_tools = ["best_sellers", "market_gap", "find_trends", "price_analysis"]
+
+    async def research(self, request: ProductResearchRequest, user_apis: Dict[str, str]) -> Dict[str, Any]:
+        """Perform product research using user's APIs"""
+        try:
+            # Validate user has required APIs
+            if not user_apis.get("anthropic_api_key") or not user_apis.get("bright_data_api_key"):
+                raise HTTPException(
+                    status_code=402,
+                    detail={
+                        "error": "API keys required",
+                        "message": "Product research requires your Anthropic and Bright Data API keys",
+                        "required_apis": ["anthropic_api_key", "bright_data_api_key"]
+                    }
+                )
+
+            # Simulate research process (replace with actual Bright Data + Anthropic integration)
+            research_data = await self._simulate_research(request, user_apis)
+
+            return {
+                "success": True,
+                "data": research_data,
+                "tool": request.tool,
+                "platform": request.platform,
+                "country": request.country,
+                "cost_to_user": "Your API usage",
+                "apis_used": ["anthropic", "bright_data"]
+            }
+
+        except Exception as e:
+            logger.error(f"Product research error: {e}")
+            raise HTTPException(status_code=500, detail=f"Research failed: {str(e)}")
+
+    async def _simulate_research(self, request: ProductResearchRequest, user_apis: Dict[str, str]) -> Dict[str, Any]:
+        """Simulate research results (replace with actual implementation)"""
+        return {
+            "products": [
+                {
+                    "name": f"Sample Product for {request.platform}",
+                    "price": "$29.99",
+                    "sales": 1250,
+                    "competition": "Low",
+                    "opportunity_score": 8.5,
+                    "category": "Electronics"
+                }
+            ],
+            "summary": {
+                "total_products": 50,
+                "high_opportunity": 12,
+                "avg_price": "$34.50",
+                "top_category": "Home & Garden"
+            },
+            "recommendations": [
+                "Focus on electronics category",
+                "Price range $25-40 shows best margins",
+                "Low competition in home automation niche"
+            ]
+        }
+
+product_research = ProductResearchService()
+
+# Dependencies
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="auth/login", auto_error=False)
+
+async def get_current_user(token: str = Depends(oauth2_scheme)) -> Dict[str, Any]:
+    """Get current user from token"""
+    if not token:
+        raise HTTPException(status_code=401, detail="Authentication required")
     
     try:
-        client = await get_bright_data_client(user_data["bright_data_api_key"])
-        tools = await client.get_tools()
-        model = init_chat_model(model="openai:gpt-4", api_key=user_data["openai_api_key"])
-
-        # Tool-specific research agent
-        research_agent = create_react_agent(
-            model,
-            tools,
-            prompt=config["prompt"],
-            name=f"{tool}_research_agent"
-        )
-
-        # Analytics agent
-        analytics_agent = create_react_agent(
-            model,
-            tools,
-            prompt="""You are an e-commerce analytics expert. Analyze:
-            - Profitability: Calculate margins (3x markup after 30% fees, 20% costs)
-            - Competition: Score (<10 sellers, <500 reviews = low competition)
-            - Demand: Score based on sales volume and trends
-            - Gaps: Confirm products missing on specific platforms (if applicable)
-            
-            Return JSON with: 
-            - product_list: [name, category, platform, price, profitability_score, competition_score, demand_score, gap_status]
-            - analytics_summary: {total_products, avg_profitability, avg_competition, avg_demand, top_opportunities}
-            - recommendations: [action, reasoning, expected_outcome]""",
-            name="analytics_agent"
-        )
-
-        # Chat agent
-        chat_agent = create_react_agent(
-            model,
-            tools,
-            prompt=f"""You are a chat assistant for the {tool.replace('-', ' ').title()} tool. 
-            Answer queries about products, categories, trends, or gaps using the latest data. 
-            Provide concise, actionable responses in JSON or plain text as requested.
-            
-            Return JSON with:
-            - answer: Detailed response
-            - data_points: [relevant_data_point, source, confidence]
-            - suggestions: [next_query, reasoning]""",
-            name=f"{tool}_chat_agent"
-        )
-
-        # TikTok learning chatbot with Enhanced Agentic RAG
-        tiktok_learning_agent = create_react_agent(
-            model,
-            tools,
-            prompt="""You are an advanced TikTok Shop learning assistant with Agentic RAG capabilities.
-            You have access to comprehensive knowledge from YouTube video transcripts and Facebook group discussions.
-
-            Your expertise includes:
-            - Product hunting and trend analysis
-            - TikTok Shop compliance and policy guidance
-            - Account reinstatement strategies
-            - Marketing and growth strategies
-            - Viral content creation techniques
-
-            Use the agentic RAG system to provide detailed, actionable insights backed by real experiences
-            from successful TikTok Shop sellers and comprehensive knowledge sources.
-
-            Return JSON with:
-            - answer: Comprehensive response with step-by-step guidance
-            - sources: [source_name, source_type, relevance_score, key_insights]
-            - tools_used: [tool_name, purpose, results_summary]
-            - recommendations: [action, reasoning, expected_outcome, timeline]
-            - related_topics: [topic_name, description, relevance_score]
-            - confidence_score: Overall confidence in the response (0-1)""",
-            name="tiktok_agentic_learning_agent"
-        )
-
-        # UI formatter agent
-        ui_formatter_agent = create_react_agent(
-            model,
-            tools,
-            prompt="""You are a UI data formatter. Format data for a React frontend in JSON:
-            - product_list: [name, category, platform, price, profitability_score, competition_score, demand_score, gap_status]
-            - category_rankings: [name, total_sales, avg_profitability, avg_competition, top_products, gap_opportunities]
-            - metadata: {sort_options: [profitability, demand, competition], filter_options: [platform, category, gap_status]}
-            - ui_state: {current_sort, current_filters, pagination_info}""",
-            name="ui_formatter_agent"
-        )
-
-        # Supervisor
-        agents = [research_agent, analytics_agent, chat_agent, tiktok_learning_agent, ui_formatter_agent]
-        supervisor = create_supervisor(
-            model=init_chat_model("openai:gpt-4", api_key=user_data["openai_api_key"]),
-            agents=agents,
-            prompt=(
-                f"You are a supervisor for the {tool.replace('-', ' ').title()} tool:\n"
-                f"- {tool}_research_agent: Handles research for {tool}.\n"
-                f"- analytics_agent: Analyzes profitability, competition, demand, gaps.\n"
-                f"- {tool}_chat_agent: Answers queries for {tool}.\n"
-                f"- tiktok_agentic_learning_agent: Advanced TikTok Shop learning with Agentic RAG, knowledge graphs, and multi-source insights.\n"
-                f"- ui_formatter_agent: Formats data for UI.\n"
-                f"Assign tasks based on query. For TikTok Shop learning, compliance, product hunting, or strategy questions, use the agentic learning agent. Do not call agents in parallel."
-            ),
-            add_handoff_back_messages=True,
-            output_mode="full_history",
-        ).compile()
-
-        result = []
-        for chunk in supervisor.stream({"messages": [{"role": "user", "content": query}]}):
-            result.extend(pretty_print_messages(chunk, last_message=True))
+        decoded = auth.verify_id_token(token)
+        user_data = await user_manager.get_user(decoded["uid"])
         
-        return result[-1]["content"] if result else {}
+        if not user_data:
+            raise HTTPException(status_code=404, detail="User not found")
+        
+        return user_data
     except Exception as e:
-        logger.error(f"Tool agent error for {tool}: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"Tool execution failed for {tool}")
+        raise HTTPException(status_code=401, detail="Invalid token")
+
+async def require_verified_user(user: Dict = Depends(get_current_user)) -> Dict[str, Any]:
+    """Require user to be YouTube verified"""
+    if user["state"] == UserState.PENDING:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": "verification_required",
+                "message": "Please complete YouTube channel verification",
+                "next_step": "youtube_verification"
+            }
+        )
+    return user
+
+async def require_active_user(user: Dict = Depends(require_verified_user)) -> Dict[str, Any]:
+    """Require user to have API configured or be in demo mode"""
+    if user["state"] not in [UserState.DEMO_MODE, UserState.API_CONFIGURED, UserState.ACTIVE]:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": "configuration_required",
+                "message": "Please choose demo mode or configure your API keys",
+                "next_step": "api_configuration"
+            }
+        )
+    return user
 
 # API Endpoints
 
+@app.get("/")
+async def root():
+    return {
+        "message": "TikTok Analytics Pro - Complete System",
+        "services": {
+            "tiktok_learning": "FREE - Powered by owner's Gemini API",
+            "product_research": "PAID - Uses your APIs (Anthropic + Bright Data)"
+        },
+        "youtube_channel": YOUTUBE_CHANNEL_CONFIG,
+        "status": "operational"
+    }
+
 # Authentication Endpoints
 @app.post("/auth/register")
-async def register_user(request: Dict[str, Any]):
-    """
-    Register a new user
-    """
+async def register(user: UserRegistration):
+    """Register new user"""
     try:
-        email = request.get('email')
-        uid = request.get('uid')
-        password = request.get('password')  # For development mode
-        development_mode = request.get('development_mode', False)
+        # Create Firebase user (in production)
+        # For demo, create local user
+        uid = f"user_{user.email.split('@')[0]}_{int(datetime.now().timestamp())}"
         
-        if not email:
-            raise HTTPException(status_code=400, detail="Email is required")
+        user_data = await user_manager.create_user(user.email, uid, user.full_name)
         
-        if development_mode:
-            # Development mode: Create user without Firebase
-            logger.info(f"🔧 Development mode: Registering user {email}")
-            
-            # Create user in user_manager
-            user_status = UserStatus(
-                email=email,
-                uid=uid or f"dev-{email}",
-                active=True,
-                youtube_subscribed=True,  # Skip verification in dev mode
-                api_keys_configured=False,
-                verified_at=None
-            )
-            
-            # Store in user manager
-            await user_manager.create_user(user_status)
-            
-            return {
-                "message": "User registered successfully (Development Mode)",
-                "user": {
-                    "email": email,
-                    "uid": uid,
-                    "status": "active"
-                },
-                "access": {
-                    "has_access": True,
-                    "reason": "development_mode",
-                    "requires_action": "api_configuration"
-                }
-            }
-        else:
-            # Production mode: Use Firebase
-            if not uid:
-                raise HTTPException(status_code=400, detail="UID is required")
-            
-            # Create user in user_manager
-            user_status = UserStatus(
-                email=email,
-                uid=uid,
-                active=False,  # Requires verification
-                youtube_subscribed=False,
-                api_keys_configured=False,
-                verified_at=None
-            )
-            
-            await user_manager.create_user(user_status)
-            
-            return {
-                "message": "User registered successfully",
-                "user": {
-                    "email": email,
-                    "uid": uid,
-                    "status": "pending_verification"
-                },
-                "access": {
-                    "has_access": False,
-                    "reason": "authorization_pending",
-                    "requires_action": "youtube_verification"
-                }
-            }
-            
-    except Exception as e:
-        logger.error(f"Registration error: {e}")
-        raise HTTPException(status_code=500, detail=f"Registration failed: {str(e)}")
-
-@app.post("/auth/verify")
-async def verify_user():
-    """
-    Verify user authentication
-    """
-    try:
         return {
-            "message": "User verified successfully",
-            "access": {
-                "has_access": True,
-                "reason": "verified"
-            }
+            "message": "Registration successful",
+            "user": user_data,
+            "next_step": "youtube_verification",
+            "youtube_channel": YOUTUBE_CHANNEL_CONFIG
         }
     except Exception as e:
-        logger.error(f"Verification error: {e}")
-        raise HTTPException(status_code=500, detail=f"Verification failed: {str(e)}")
+        raise HTTPException(status_code=400, detail=str(e))
 
-@app.get("/auth/status")
-async def get_auth_status_endpoint(user_data: Dict = Depends(get_current_user)):
-    """
-    Get user authentication status
-    """
+@app.post("/auth/verify-youtube")
+async def verify_youtube(verification: YouTubeVerification, user: Dict = Depends(get_current_user)):
+    """Verify YouTube subscription with AI"""
     try:
-        return {
-            "user": {
-                "email": user_data.get('email'),
-                "uid": user_data.get('uid'),
-                "status": "active" if user_data.get('active') else "inactive",
-                "api_configured": user_data.get('api_keys_configured', False)
-            },
-            "access": {
-                "has_access": user_data.get('active', False),
-                "reason": "verified" if user_data.get('active') else "pending_verification"
-            }
-        }
-    except Exception as e:
-        logger.error(f"Status check error: {e}")
-        return {
-            "user": {
-                "email": "unknown",
-                "uid": "unknown",
-                "status": "unknown",
-                "api_configured": False
-            },
-            "access": {
-                "has_access": False,
-                "reason": "error"
-            }
-        }
-
-@app.post("/login")
-async def login(user: User):
-    """
-    Authenticate user and store API keys
-    """
-    try:
-        # Store user data in Firestore
-        user_ref = db.collection('users').document(user.email)
-        user_ref.set({
-            'email': user.email,
-            'bright_data_api_key': user.bright_data_api_key,
-            'openai_api_key': user.openai_api_key,
-            'active': True,
-            'created_at': firestore.SERVER_TIMESTAMP
-        })
-        
-        return {"message": "User authenticated successfully", "email": user.email}
-    except Exception as e:
-        logger.error(f"Login error: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
-
-# Enhanced Authorization and API Configuration Endpoints
-
-@app.get("/api/auth/status")
-async def get_auth_status(user_data: Dict = Depends(get_current_user)):
-    """Get user's authentication and authorization status"""
-    try:
-        access = user_data.get("access", {})
-        profile = user_data.get("profile", {})
-
-        return {
-            "success": True,
-            "user": {
-                "uid": user_data["uid"],
-                "email": user_data["email"],
-                "status": profile.get("status"),
-                "api_configured": profile.get("api_configured", False)
-            },
-            "access": access,
-            "youtube_channel": user_manager.get_youtube_channel_info()
-        }
-    except Exception as e:
-        logger.error(f"Auth status error: {str(e)}")
-        raise HTTPException(status_code=500, detail="Failed to get auth status")
-
-
-@app.get("/api/auth/youtube-verification-info")
-async def get_youtube_verification_info(user_data: Dict = Depends(get_current_user)):
-    """Get YouTube verification instructions and channel info"""
-    try:
-        instructions = await youtube_verification_ai.get_verification_instructions()
-        return {
-            "success": True,
-            "instructions": instructions
-        }
-    except Exception as e:
-        logger.error(f"YouTube info error: {str(e)}")
-        raise HTTPException(status_code=500, detail="Failed to get YouTube info")
-
-
-@app.post("/api/auth/verify-youtube")
-async def verify_youtube_subscription(
-    screenshot_file: UploadFile = File(...),
-    user_data: Dict = Depends(get_current_user)
-):
-    """Verify YouTube subscription using AI-powered screenshot analysis"""
-    try:
-        # Read screenshot data
-        screenshot_data = await screenshot_file.read()
-
-        # Verify subscription using AI
-        result, details = await youtube_verification_ai.verify_subscription_screenshot(
-            screenshot_data,
-            user_data["uid"]
+        # Verify screenshot with AI
+        result = await youtube_verifier.verify_screenshot(
+            verification.screenshot_base64,
+            verification.channel_url
         )
-
-        # Update user authorization status
-        if result == AuthorizationResult.APPROVED:
-            await user_manager.update_authorization_status(
-                user_data["uid"],
-                UserStatus.API_PENDING,  # Move to API configuration step
-                details
+        
+        if result["verified"] and result["confidence"] > 0.7:
+            # Update user to verified state
+            await user_manager.update_user_state(
+                user["uid"],
+                UserState.VERIFIED,
+                {
+                    "youtube_verified": True,
+                    "verification_details": result,
+                    "verified_at": datetime.now()
+                }
             )
-
+            
             return {
                 "success": True,
-                "result": "approved",
-                "message": "YouTube subscription verified! Please configure your API keys.",
-                "next_step": "api_configuration",
-                "details": details
+                "message": "YouTube subscription verified!",
+                "verification_result": result,
+                "next_step": "choose_mode"
             }
         else:
-            await user_manager.update_authorization_status(
-                user_data["uid"],
-                UserStatus.INACTIVE,
-                details
-            )
-
             return {
                 "success": False,
-                "result": result.value,
-                "message": f"Verification failed: {result.value}",
-                "details": details,
+                "message": "Verification failed. Please ensure you're subscribed and screenshot is clear.",
+                "verification_result": result,
                 "retry_allowed": True
             }
-
+    
     except Exception as e:
-        logger.error(f"YouTube verification error: {str(e)}")
-        raise HTTPException(status_code=500, detail="Verification failed")
+        raise HTTPException(status_code=500, detail=f"Verification failed: {str(e)}")
 
-
-@app.post("/api/auth/configure-apis")
-async def configure_user_apis(
-    request: Dict[str, Any],
-    user_data: Dict = Depends(get_current_user)
-):
-    """Configure user's API keys"""
+@app.post("/auth/configure-mode")
+async def configure_mode(config: APIConfiguration, user: Dict = Depends(require_verified_user)):
+    """Configure user mode (demo or API keys)"""
     try:
-        # Extract API keys from request
-        api_config = APIConfiguration(
-            anthropic_api_key=request.get("anthropic_api_key"),
-            bright_data_api_key=request.get("bright_data_api_key"),
-            openai_api_key=request.get("openai_api_key"),
-            gemini_api_key=request.get("gemini_api_key"),
-            configured_at=datetime.now()
-        )
-
-        # Validate at least required APIs are provided
-        if not api_config.anthropic_api_key or not api_config.bright_data_api_key:
-            raise HTTPException(
-                status_code=400,
-                detail="Anthropic and Bright Data API keys are required"
+        if config.demo_mode:
+            # Set user to demo mode
+            await user_manager.update_user_state(
+                user["uid"],
+                UserState.DEMO_MODE,
+                {
+                    "mode": "demo",
+                    "demo_tokens_used": 0,
+                    "demo_tokens_limit": 100
+                }
             )
-
-        # Save API configuration
-        success = await user_manager.save_api_configuration(user_data["uid"], api_config)
-
-        if success:
-            # Validate APIs
-            validation_results = await user_manager.validate_user_apis(user_data["uid"])
-
+            
             return {
                 "success": True,
-                "message": "API keys configured successfully",
-                "validation": validation_results,
-                "status": "active"
+                "mode": "demo",
+                "message": "Demo mode activated! You have 100 free research tokens.",
+                "services": {
+                    "tiktok_learning": "Unlimited FREE access",
+                    "product_research": "100 demo tokens using our APIs"
+                },
+                "redirect": "/dashboard"
             }
         else:
-            raise HTTPException(status_code=500, detail="Failed to save API configuration")
-
-    except Exception as e:
-        logger.error(f"API configuration error: {str(e)}")
-        raise HTTPException(status_code=500, detail="API configuration failed")
-
-
-@app.get("/api/auth/api-status")
-async def get_api_status(user_data: Dict = Depends(get_current_user)):
-    """Get user's API configuration status"""
-    try:
-        validation_results = await user_manager.validate_user_apis(user_data["uid"])
-
-        return {
-            "success": True,
-            "api_status": validation_results,
-            "configured": user_data.get("profile", {}).get("api_configured", False)
-        }
-    except Exception as e:
-        logger.error(f"API status error: {str(e)}")
-        raise HTTPException(status_code=500, detail="Failed to get API status")
-
-
-@app.get("/api/auth/api-keys")
-async def get_user_api_keys(user_data: Dict = Depends(get_current_user)):
-    """Get user's API keys (masked for security)"""
-    try:
-        api_keys = await user_manager.get_user_api_keys(user_data["uid"])
-
-        # Mask API keys for security
-        masked_keys = {}
-        if api_keys:
-            for key, value in api_keys.items():
-                if value:
-                    masked_keys[key] = f"{value[:8]}...{value[-4:]}" if len(value) > 12 else "***"
-                else:
-                    masked_keys[key] = None
-
-        return {
-            "success": True,
-            "api_keys": masked_keys,
-            "configured": bool(api_keys)
-        }
-    except Exception as e:
-        logger.error(f"Get API keys error: {str(e)}")
-        raise HTTPException(status_code=500, detail="Failed to get API keys")
-
-
-@app.put("/api/auth/api-keys")
-async def update_user_api_keys(
-    request: Dict[str, Any],
-    user_data: Dict = Depends(get_current_user)
-):
-    """Update specific API keys (CRUD Update)"""
-    try:
-        # Get current API keys
-        current_keys = await user_manager.get_user_api_keys(user_data["uid"]) or {}
-
-        # Update only provided keys
-        updated_keys = current_keys.copy()
-        for key, value in request.items():
-            if key in ["anthropic_api_key", "bright_data_api_key", "openai_api_key", "gemini_api_key"]:
-                if value:  # Only update if value is provided
-                    updated_keys[key] = value
-
-        # Create new API configuration
-        api_config = APIConfiguration(
-            anthropic_api_key=updated_keys.get("anthropic_api_key"),
-            bright_data_api_key=updated_keys.get("bright_data_api_key"),
-            openai_api_key=updated_keys.get("openai_api_key"),
-            gemini_api_key=updated_keys.get("gemini_api_key"),
-            configured_at=datetime.now()
-        )
-
-        # Save updated configuration
-        success = await user_manager.save_api_configuration(user_data["uid"], api_config)
-
-        if success:
+            # Configure API keys
+            if not config.anthropic_api_key or not config.bright_data_api_key:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Anthropic and Bright Data API keys are required"
+                )
+            
+            # Store encrypted API keys (implement encryption)
+            api_data = {
+                "anthropic_api_key": config.anthropic_api_key,
+                "bright_data_api_key": config.bright_data_api_key,
+                "openai_api_key": config.openai_api_key
+            }
+            
+            await user_manager.update_user_state(
+                user["uid"],
+                UserState.API_CONFIGURED,
+                {
+                    "mode": "api_configured",
+                    "api_keys": api_data,  # Encrypt in production
+                    "api_configured": True
+                }
+            )
+            
             return {
                 "success": True,
-                "message": "API keys updated successfully"
+                "mode": "api_configured",
+                "message": "API keys configured successfully!",
+                "services": {
+                    "tiktok_learning": "Unlimited FREE access",
+                    "product_research": "Unlimited using your APIs"
+                },
+                "redirect": "/dashboard"
             }
-        else:
-            raise HTTPException(status_code=500, detail="Failed to update API keys")
-
-    except Exception as e:
-        logger.error(f"Update API keys error: {str(e)}")
-        raise HTTPException(status_code=500, detail="API keys update failed")
-
-
-@app.delete("/api/auth/api-keys/{api_type}")
-async def delete_api_key(
-    api_type: str,
-    user_data: Dict = Depends(get_current_user)
-):
-    """Delete specific API key (CRUD Delete)"""
-    try:
-        if api_type not in ["anthropic_api_key", "bright_data_api_key", "openai_api_key", "gemini_api_key"]:
-            raise HTTPException(status_code=400, detail="Invalid API key type")
-
-        # Get current API keys
-        current_keys = await user_manager.get_user_api_keys(user_data["uid"]) or {}
-
-        # Remove the specified key
-        current_keys[api_type] = None
-
-        # Create updated API configuration
-        api_config = APIConfiguration(
-            anthropic_api_key=current_keys.get("anthropic_api_key"),
-            bright_data_api_key=current_keys.get("bright_data_api_key"),
-            openai_api_key=current_keys.get("openai_api_key"),
-            gemini_api_key=current_keys.get("gemini_api_key"),
-            configured_at=datetime.now()
-        )
-
-        # Save updated configuration
-        success = await user_manager.save_api_configuration(user_data["uid"], api_config)
-
-        if success:
-            return {
-                "success": True,
-                "message": f"{api_type.replace('_', ' ').title()} deleted successfully"
-            }
-        else:
-            raise HTTPException(status_code=500, detail="Failed to delete API key")
-
-    except Exception as e:
-        logger.error(f"Delete API key error: {str(e)}")
-        raise HTTPException(status_code=500, detail="API key deletion failed")
-
-@app.get("/research/{tool}")
-async def get_research(tool: str, user_data: Dict = Depends(get_current_user)):
-    if tool not in TOOL_CONFIG:
-        raise HTTPException(status_code=400, detail="Invalid tool")
     
-    query = f"Run comprehensive analysis for {tool.replace('-', ' ').title()}. Fetch best-selling, low-competition, high-profit products, identify trends and gaps, and format data for UI display."
-    
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Configuration failed: {str(e)}")
+
+# Service Endpoints
+
+@app.post("/services/tiktok-learning/chat")
+async def tiktok_learning_chat(message: ChatMessage, user: Dict = Depends(require_verified_user)):
+    """TikTok learning chat - FREE service"""
     try:
-        result = await run_tool_agent(tool, query, user_data)
+        response = await tiktok_service.chat(message.message, user["uid"])
         
-        # Store research history
-        user_ref = db.collection("users").document(user_data["email"].replace(".", "_"))
-        user_ref.collection("research_history").add({
-            "tool": tool,
-            "query": query,
-            "result": result,
-            "timestamp": datetime.now()
-        })
+        # Log usage
+        if db:
+            db.collection("chat_history").add({
+                "user_id": user["uid"],
+                "service": "tiktok_learning",
+                "message": message.message,
+                "response": response["response"],
+                "timestamp": datetime.now(),
+                "cost": "FREE"
+            })
+        
+        return response
+    
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Chat failed: {str(e)}")
+
+@app.post("/services/product-research")
+async def product_research_endpoint(request: ProductResearchRequest, user: Dict = Depends(require_active_user)):
+    """Product research - Uses user's APIs or demo tokens"""
+    try:
+        if user["state"] == UserState.DEMO_MODE:
+            # Check demo tokens
+            if user.get("demo_tokens_used", 0) >= user.get("demo_tokens_limit", 100):
+                raise HTTPException(
+                    status_code=402,
+                    detail={
+                        "error": "demo_limit_reached",
+                        "message": "Demo tokens exhausted. Please configure your API keys.",
+                        "action": "configure_apis"
+                    }
+                )
+            
+            # Use company APIs for demo
+            user_apis = {
+                "anthropic_api_key": os.getenv("ANTHROPIC_API_KEY"),
+                "bright_data_api_key": os.getenv("BRIGHT_DATA_API_KEY")
+            }
+            
+            # Increment demo token usage
+            await user_manager.update_user_state(
+                user["uid"],
+                UserState.DEMO_MODE,
+                {"demo_tokens_used": user.get("demo_tokens_used", 0) + 1}
+            )
+        
+        else:
+            # Use user's APIs
+            user_apis = user.get("api_keys", {})
+        
+        result = await product_research.research(request, user_apis)
+        
+        # Log usage
+        if db:
+            db.collection("research_history").add({
+                "user_id": user["uid"],
+                "tool": request.tool,
+                "platform": request.platform,
+                "country": request.country,
+                "query": request.query,
+                "result": result,
+                "timestamp": datetime.now(),
+                "mode": user["state"]
+            })
         
         return result
-        
+    
     except Exception as e:
-        logger.error(f"Research error for {tool}: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"Research failed for {tool}")
-
-# Import TikTok RAG system at the top of the file
-from tiktok_rag_integration import TikTokLearningService
-from analytics_platform.analytics_service import AnalyticsService
-from user_management import user_manager, UserStatus, APIConfiguration
-from youtube_verification import youtube_verification_ai
-
-# Initialize TikTok Learning Service
-tiktok_service = TikTokLearningService()
-
-# Initialize Analytics Service
-analytics_service = AnalyticsService()
-
-@app.post("/chat/{tool}")
-async def chat(tool: str, request: ChatRequest, user_data: Dict = Depends(get_current_user)):
-    """Enhanced chat endpoint with proper API routing"""
-    if tool not in TOOL_CONFIG and tool != "tiktok_learning":
-        raise HTTPException(status_code=400, detail="Invalid tool")
-
-    try:
-        # Special handling for TikTok Learning with Enhanced Agentic RAG
-        if tool == "tiktok_learning":
-            # TikTok Learning uses OWNER'S APIs (Gemini) - NO USER API CHECK NEEDED
-            rag_enabled = request.context.get("rag_enabled", True) if request.context else True
-            use_knowledge_graph = request.context.get("use_knowledge_graph", True) if request.context else True
-            focus_category = request.context.get("focus_category") if request.context else None
-
-            # Use OWNER'S Gemini API (system-wide, no user API required)
-            result = await tiktok_service.handle_chat_request(
-                message=request.message,
-                user_id=user_data["email"],
-                rag_enabled=rag_enabled,
-                use_owner_apis=True  # Use owner's APIs, not user's
-            )
-
-            # Enhance result with system information
-            if isinstance(result, dict) and "tools_used" in result:
-                result["enhanced_features"] = {
-                    "agentic_rag": True,
-                    "knowledge_graph": use_knowledge_graph,
-                    "multi_source_data": True,
-                    "real_time_insights": True,
-                    "owner_apis": True,  # Using owner's APIs
-                    "cost_to_user": "FREE"  # Free for users
-                }
-
-            return result
-
-        # For other tools (research tools), check user's API keys
-        user_api_keys = await user_manager.get_user_api_keys(user_data["uid"])
-
-        if not user_api_keys:
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "error": "api_configuration_required",
-                    "message": "Please configure your API keys to use research tools",
-                    "action": "configure_apis"
-                }
-            )
-
-            # Enhance result with agentic information
-            if isinstance(result, dict) and "tools_used" in result:
-                result["enhanced_features"] = {
-                    "agentic_rag": True,
-                    "knowledge_graph": use_knowledge_graph,
-                    "multi_source_data": True,
-                    "real_time_insights": True
-                }
-        else:
-            # Determine the actual tool to use
-            actual_tool = tool if tool != "tiktok_learning" else "tiktok-learning"
-            result = await run_tool_agent(actual_tool, request.message, user_data)
-        
-        # Store chat history
-        user_ref = db.collection("users").document(user_data["email"].replace(".", "_"))
-        user_ref.collection("chat_history").add({
-            "tool": tool,
-            "message": request.message,
-            "response": result.get("response", result) if isinstance(result, dict) else result,
-            "sources": result.get("sources", []) if isinstance(result, dict) else [],
-            "confidence": result.get("confidence", 0.0) if isinstance(result, dict) else 0.0,
-            "model_used": result.get("model_used", "") if isinstance(result, dict) else "",
-            "timestamp": datetime.now(),
-            "context": request.context
-        })
-        
-        return result
-        
-    except Exception as e:
-        logger.error(f"Chat error for {tool}: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"Chat failed for {tool}")
-
-
-# New endpoints for TikTok Agentic RAG data ingestion
-@app.post("/api/tiktok-learning/ingest/youtube")
-async def ingest_youtube_transcripts(
-    request: Dict[str, Any],
-    user_data: Dict = Depends(get_current_user)
-):
-    """
-    Ingest YouTube video transcripts into the TikTok learning system.
-
-    Expected request format:
-    {
-        "transcripts": [
-            {
-                "video_id": "string",
-                "title": "string",
-                "transcript": "string",
-                "channel": "string",
-                "duration": int,
-                "views": int,
-                "upload_date": "string",
-                "tags": ["string"],
-                "url": "string"
-            }
-        ]
-    }
-    """
-    try:
-        transcripts = request.get("transcripts", [])
-        if not transcripts:
-            raise HTTPException(status_code=400, detail="No transcripts provided")
-
-        # Use the enhanced TikTok service for ingestion
-        result = await tiktok_service.ingest_youtube_data(transcripts)
-
-        # Log the ingestion for the user
-        user_ref = db.collection("users").document(user_data["email"].replace(".", "_"))
-        user_ref.collection("ingestion_history").add({
-            "type": "youtube_transcripts",
-            "count": len(transcripts),
-            "timestamp": datetime.now(),
-            "result": result
-        })
-
-        return {
-            "success": True,
-            "message": f"Successfully ingested {len(transcripts)} YouTube transcripts",
-            "result": result
-        }
-
-    except Exception as e:
-        logger.error(f"YouTube ingestion error: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"YouTube ingestion failed: {str(e)}")
-
-
-@app.post("/api/tiktok-learning/ingest/facebook")
-async def ingest_facebook_data(
-    request: Dict[str, Any],
-    user_data: Dict = Depends(get_current_user)
-):
-    """
-    Ingest Facebook groups posts and comments into the TikTok learning system.
-
-    Expected request format:
-    {
-        "facebook_data": [
-            {
-                "id": "string",
-                "type": "post" | "comment",
-                "content": "string",
-                "author": "string",
-                "group_name": "string",
-                "likes": int,
-                "comments_count": int,
-                "shares": int,
-                "post_date": "string",
-                "engagement_score": float,
-                "url": "string"
-            }
-        ]
-    }
-    """
-    try:
-        facebook_data = request.get("facebook_data", [])
-        if not facebook_data:
-            raise HTTPException(status_code=400, detail="No Facebook data provided")
-
-        # Use the enhanced TikTok service for ingestion
-        result = await tiktok_service.ingest_facebook_data(facebook_data)
-
-        # Log the ingestion for the user
-        user_ref = db.collection("users").document(user_data["email"].replace(".", "_"))
-        user_ref.collection("ingestion_history").add({
-            "type": "facebook_data",
-            "count": len(facebook_data),
-            "timestamp": datetime.now(),
-            "result": result
-        })
-
-        return {
-            "success": True,
-            "message": f"Successfully ingested {len(facebook_data)} Facebook items",
-            "result": result
-        }
-
-    except Exception as e:
-        logger.error(f"Facebook ingestion error: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"Facebook ingestion failed: {str(e)}")
-
-
-@app.get("/api/tiktok-learning/status")
-async def get_tiktok_learning_status(user_data: Dict = Depends(get_current_user)):
-    """Get the status of the TikTok learning system."""
-    try:
-        # Get system status
-        status = {
-            "system": "TikTok Agentic RAG Learning System v2.0",
-            "features": {
-                "agentic_rag": True,
-                "knowledge_graph": True,
-                "multi_source_data": True,
-                "youtube_transcripts": True,
-                "facebook_groups": True,
-                "real_time_search": True,
-                "gemini_api": True
-            },
-            "capabilities": [
-                "Product hunting insights",
-                "Compliance guidance",
-                "Reinstatement strategies",
-                "Marketing strategies",
-                "Trend analysis",
-                "Real-time knowledge retrieval"
-            ]
-        }
-
-        return status
-
-    except Exception as e:
-        logger.error(f"Status check error: {str(e)}")
-        raise HTTPException(status_code=500, detail="Status check failed")
-
-
-@app.get("/user/status")
-async def get_user_status(user_data: Dict = Depends(get_current_user)):
-    return {
-        "email": user_data["email"],
-        "active": user_data.get("active", False),
-        "verified_at": user_data.get("verified_at"),
-        "created_at": user_data.get("created_at")
-    }
-
-@app.get("/tools")
-async def get_available_tools():
-    return {
-        "tools": [
-            {"id": tool_id, "name": tool_id.replace('-', ' ').title(), "platform": config["platform"]}
-            for tool_id, config in TOOL_CONFIG.items()
-        ]
-    }
-
-# Analytics Platform Endpoints
-
-@app.get("/api/analytics/check-apis")
-async def check_research_apis(user_data: Dict = Depends(get_current_user)):
-    """Check if user has required APIs configured for research tools"""
-    try:
-        user_api_keys = await user_manager.get_user_api_keys(user_data["uid"])
-
-        # Check required APIs for research tools
-        required_apis = {
-            "anthropic_api_key": bool(user_api_keys and user_api_keys.get("anthropic_api_key")),
-            "bright_data_api_key": bool(user_api_keys and user_api_keys.get("bright_data_api_key"))
-        }
-
-        # Optional APIs
-        optional_apis = {
-            "openai_api_key": bool(user_api_keys and user_api_keys.get("openai_api_key")),
-            "gemini_api_key": bool(user_api_keys and user_api_keys.get("gemini_api_key"))
-        }
-
-        all_required_configured = all(required_apis.values())
-
-        return {
-            "success": True,
-            "apis_configured": all_required_configured,
-            "required_apis": required_apis,
-            "optional_apis": optional_apis,
-            "missing_required": [api for api, configured in required_apis.items() if not configured],
-            "can_access_research": all_required_configured
-        }
-
-    except Exception as e:
-        logger.error(f"API check error: {str(e)}")
-        raise HTTPException(status_code=500, detail="Failed to check API configuration")
-
-
-@app.post("/api/analytics/research")
-async def perform_analytics_research(
-    request: Dict[str, Any],
-    user_data: Dict = Depends(get_current_user)  # Changed from get_authorized_user
-):
-    """
-    Perform comprehensive e-commerce research using user's APIs.
-    First checks if APIs are configured before proceeding.
-
-    Request format:
-    {
-        "platform": "amazon|ebay|walmart|tiktok_shop",
-        "search_query": "product search query",
-        "analysis_types": ["best_sellers", "gap_analysis", "price_analysis"],
-        "config": {
-            "max_results": 50,
-            "include_reviews": false,
-            "export_format": "csv",
-            "ui_preferences": {}
-        }
-    }
-    """
-    try:
-        platform = request.get("platform")
-        search_query = request.get("search_query")
-        analysis_types = request.get("analysis_types", ["best_sellers"])
-        config = request.get("config", {})
-
-        if not platform or not search_query:
-            raise HTTPException(status_code=400, detail="Platform and search_query are required")
-
-        # STEP 1: Check if user has required APIs configured
-        user_api_keys = await user_manager.get_user_api_keys(user_data["uid"])
-
-        if not user_api_keys:
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "error": "api_configuration_required",
-                    "message": "Please configure your API keys to use research tools",
-                    "action": "configure_apis",
-                    "required_apis": ["anthropic_api_key", "bright_data_api_key"]
-                }
-            )
-
-        # STEP 2: Check specific required APIs
-        missing_apis = []
-        if not user_api_keys.get("anthropic_api_key"):
-            missing_apis.append("anthropic_api_key")
-        if not user_api_keys.get("bright_data_api_key"):
-            missing_apis.append("bright_data_api_key")
-
-        if missing_apis:
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "error": "missing_required_apis",
-                    "message": f"Missing required API keys: {', '.join(missing_apis)}",
-                    "action": "configure_apis",
-                    "missing_apis": missing_apis,
-                    "required_apis": ["anthropic_api_key", "bright_data_api_key"]
-                }
-            )
-
-        # STEP 3: Validate API keys are working
-        validation_results = await user_manager.validate_user_apis(user_data["uid"])
-
-        if not validation_results.get("anthropic") or not validation_results.get("bright_data"):
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "error": "invalid_api_keys",
-                    "message": "One or more API keys are invalid. Please check your configuration.",
-                    "action": "update_apis",
-                    "validation_results": validation_results
-                }
-            )
-
-        # STEP 4: Proceed with research using user's APIs
-        config["user_api_keys"] = user_api_keys
-
-        research_result = await analytics_service.perform_research(
-            platform=platform,
-            search_query=search_query,
-            analysis_types=analysis_types,
-            research_config=config
-        )
-
-        return {
-            "success": True,
-            "research_result": research_result,
-            "user_id": user_data["email"],
-            "using_user_apis": True,
-            "api_validation": validation_results
-        }
-
-    except HTTPException:
-        # Re-raise HTTP exceptions (API configuration errors)
-        raise
-    except Exception as e:
-        logger.error(f"Analytics research error: {str(e)}")
         raise HTTPException(status_code=500, detail=f"Research failed: {str(e)}")
 
+# Utility Endpoints
 
-@app.get("/api/analytics/platforms")
-async def get_supported_platforms(user_data: Dict = Depends(get_current_user)):
-    """Get list of supported e-commerce platforms"""
-    try:
-        platforms = await analytics_service.get_supported_platforms()
-        return {
-            "success": True,
-            "platforms": platforms
-        }
-    except Exception as e:
-        logger.error(f"Error getting platforms: {str(e)}")
-        raise HTTPException(status_code=500, detail="Failed to get platforms")
-
-
-@app.get("/api/analytics/analyses")
-async def get_supported_analyses(user_data: Dict = Depends(get_current_user)):
-    """Get list of supported analysis types"""
-    try:
-        analyses = await analytics_service.get_supported_analyses()
-        return {
-            "success": True,
-            "analyses": analyses
-        }
-    except Exception as e:
-        logger.error(f"Error getting analyses: {str(e)}")
-        raise HTTPException(status_code=500, detail="Failed to get analyses")
-
-
-@app.get("/api/analytics/platform/{platform}/capabilities")
-async def get_platform_capabilities(
-    platform: str,
-    user_data: Dict = Depends(get_current_user)
-):
-    """Get capabilities for specific platform"""
-    try:
-        capabilities = await analytics_service.get_platform_capabilities(platform)
-        return {
-            "success": True,
-            "platform": platform,
-            "capabilities": capabilities
-        }
-    except Exception as e:
-        logger.error(f"Error getting platform capabilities: {str(e)}")
-        raise HTTPException(status_code=500, detail="Failed to get platform capabilities")
-
-
-@app.post("/api/analytics/export")
-async def export_research_data(
-    request: Dict[str, Any],
-    user_data: Dict = Depends(get_current_user)
-):
-    """
-    Export research data in various formats (CSV, JSON, Excel).
-
-    Request format:
-    {
-        "research_id": "research_123456789",
-        "export_format": "csv|json|excel|parquet",
-        "compression": "zip|gzip",
-        "include_metadata": true,
-        "include_quality_metrics": true
+@app.get("/user/status")
+async def get_user_status(user: Dict = Depends(get_current_user)):
+    """Get user status and available actions"""
+    return {
+        "user": {
+            "email": user["email"],
+            "state": user["state"],
+            "youtube_verified": user.get("youtube_verified", False),
+            "api_configured": user.get("api_configured", False),
+            "demo_tokens_remaining": user.get("demo_tokens_limit", 100) - user.get("demo_tokens_used", 0)
+        },
+        "services": {
+            "tiktok_learning": {
+                "available": user["state"] != UserState.PENDING,
+                "cost": "FREE"
+            },
+            "product_research": {
+                "available": user["state"] in [UserState.DEMO_MODE, UserState.API_CONFIGURED, UserState.ACTIVE],
+                "cost": "Demo tokens" if user["state"] == UserState.DEMO_MODE else "Your APIs"
+            }
+        },
+        "youtube_channel": YOUTUBE_CHANNEL_CONFIG
     }
-    """
-    try:
-        research_id = request.get("research_id")
-        export_format = request.get("export_format", "csv")
 
-        if not research_id:
-            raise HTTPException(status_code=400, detail="research_id is required")
+@app.get("/platforms")
+async def get_supported_platforms():
+    """Get supported platforms and tools"""
+    return {
+        "platforms": product_research.supported_platforms,
+        "tools": product_research.supported_tools,
+        "countries": ["US", "UK", "CA", "AU", "DE", "FR", "IT", "ES"]
+    }
 
-        # For now, return a simulated export response
-        # In production, you would retrieve the research data and export it
-
-        return {
-            "success": True,
-            "export_info": {
-                "research_id": research_id,
-                "format": export_format,
-                "download_url": f"/api/analytics/download/{research_id}",
-                "expires_at": "2024-02-01T00:00:00Z"
-            }
-        }
-
-    except Exception as e:
-        logger.error(f"Export error: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"Export failed: {str(e)}")
-
-
-@app.get("/api/analytics/health")
-async def analytics_health_check():
-    """Health check for analytics platform"""
-    try:
-        health_status = await analytics_service.health_check()
-        return health_status
-    except Exception as e:
-        logger.error(f"Health check error: {str(e)}")
-        return {
-            "service": "unhealthy",
-            "error": str(e),
-            "timestamp": datetime.now().isoformat()
-        }
-
-
-# Initialize new system components
-api_key_manager = APIKeyManager(db) if db else None
-product_analysis_tools = ProductAnalysisTools()
-if api_key_manager:
-    bright_data_integration = BrightDataMCPIntegration(api_key_manager)
-    agent_orchestrator = AgentOrchestrator()
-    conversational_rag = ConversationalRAGSystem(api_key_manager)
-else:
-    bright_data_integration = None
-    agent_orchestrator = None
-    conversational_rag = None
-
-# New API Endpoints for Enhanced Product Analysis
-
-@app.get("/api/tools/available")
-async def get_available_analysis_tools():
-    """Get all available analysis tools"""
-    try:
-        tools = product_analysis_tools.get_available_tools()
-        return {
-            "success": True,
-            "tools": tools
-        }
-    except Exception as e:
-        logger.error(f"Failed to get available tools: {str(e)}")
-        raise HTTPException(status_code=500, detail="Failed to get available tools")
-
-@app.get("/api/platforms/supported")
-async def get_supported_platforms_and_countries():
-    """Get supported platforms and their countries"""
-    try:
-        platform_country_matrix = product_analysis_tools.get_platform_country_matrix()
-        return {
-            "success": True,
-            "platforms": platform_country_matrix
-        }
-    except Exception as e:
-        logger.error(f"Failed to get platforms: {str(e)}")
-        raise HTTPException(status_code=500, detail="Failed to get supported platforms")
-
-@app.post("/api/analysis/execute")
-async def execute_product_analysis(
-    request: Dict[str, Any],
-    user_data: Dict = Depends(get_current_user)
-):
-    """Execute product analysis with enhanced system"""
-    if not bright_data_integration:
-        raise HTTPException(status_code=500, detail="Bright Data integration not available")
-    
-    try:
-        tool = request.get("tool")
-        platform = request.get("platform")
-        country = request.get("country")
-        use_company_keys = request.get("use_company_keys", True)
-        is_demo = request.get("is_demo", False)
-        params = request.get("params", {})
-
-        if not tool or not platform or not country:
-            raise HTTPException(
-                status_code=400, 
-                detail="Tool, platform, and country are required"
-            )
-
-        result = await bright_data_integration.execute_product_analysis(
-            user_id=user_data["uid"],
-            tool=tool,
-            platform=platform,
-            country=country,
-            params=params,
-            use_company_keys=use_company_keys,
-            is_demo=is_demo
-        )
-
-        return result
-        
-    except Exception as e:
-        logger.error(f"Analysis execution failed: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"Analysis failed: {str(e)}")
-
-@app.get("/api/user/profile")
-async def get_user_profile(user_data: Dict = Depends(get_current_user)):
-    """Get user profile including API key status and demo info"""
-    if not api_key_manager:
-        raise HTTPException(status_code=500, detail="API key manager not available")
-    
-    try:
-        plan_info = await api_key_manager.get_user_plan_info(user_data["uid"])
-        return {
-            "success": True,
-            **plan_info
-        }
-    except Exception as e:
-        logger.error(f"Failed to get user profile: {str(e)}")
-        raise HTTPException(status_code=500, detail="Failed to get user profile")
-
-@app.post("/api/demo/create")
-async def create_demo_session(user_data: Dict = Depends(get_current_user)):
-    """Create a demo session for user"""
-    if not api_key_manager:
-        raise HTTPException(status_code=500, detail="API key manager not available")
-    
-    try:
-        result = await api_key_manager.create_demo_session(user_data["uid"])
-        return result
-    except Exception as e:
-        logger.error(f"Failed to create demo session: {str(e)}")
-        raise HTTPException(status_code=500, detail="Failed to create demo session")
-
-@app.post("/api/user/api-keys")
-async def configure_api_keys(
-    request: Dict[str, Any],
-    user_data: Dict = Depends(get_current_user)
-):
-    """Configure user's API keys"""
-    if not api_key_manager:
-        raise HTTPException(status_code=500, detail="API key manager not available")
-    
-    try:
-        api_keys = request.get("api_keys", {})
-        result = await api_key_manager.configure_user_api_keys(user_data["uid"], api_keys)
-        return result
-    except Exception as e:
-        logger.error(f"Failed to configure API keys: {str(e)}")
-        raise HTTPException(status_code=500, detail="Failed to configure API keys")
-
-@app.get("/api/user/api-keys")
-async def get_user_api_keys_status(user_data: Dict = Depends(get_current_user)):
-    """Get user's API key configuration status (masked)"""
-    if not api_key_manager:
-        raise HTTPException(status_code=500, detail="API key manager not available")
-    
-    try:
-        # Return masked status only for security
-        plan_info = await api_key_manager.get_user_plan_info(user_data["uid"])
-        return {
-            "success": True,
-            "api_keys_configured": plan_info.get("api_keys_configured", False)
-        }
-    except Exception as e:
-        logger.error(f"Failed to get API key status: {str(e)}")
-        raise HTTPException(status_code=500, detail="Failed to get API key status")
-
-@app.post("/api/user/api-keys/validate")
-async def validate_api_keys(user_data: Dict = Depends(get_current_user)):
-    """Validate user's API keys"""
-    if not api_key_manager:
-        raise HTTPException(status_code=500, detail="API key manager not available")
-    
-    try:
-        # This would implement actual API key validation
-        # For now, return a mock response
-        return {
-            "success": True,
-            "statuses": [
-                {
-                    "provider": "bright_data",
-                    "configured": True,
-                    "valid": True,
-                    "last_tested": datetime.now().isoformat()
-                }
-            ]
-        }
-    except Exception as e:
-        logger.error(f"Failed to validate API keys: {str(e)}")
-        raise HTTPException(status_code=500, detail="Failed to validate API keys")
-
-@app.get("/api/user/api-keys/status")
-async def get_api_key_statuses(user_data: Dict = Depends(get_current_user)):
-    """Get detailed status of user's API keys"""
-    if not api_key_manager:
-        raise HTTPException(status_code=500, detail="API key manager not available")
-    
-    try:
-        # Mock response for now
-        return [
-            {
-                "provider": "bright_data",
-                "configured": False,
-                "valid": False,
-                "last_tested": None,
-                "error": None
-            },
-            {
-                "provider": "openai",
-                "configured": False,
-                "valid": False,
-                "last_tested": None,
-                "error": None
-            },
-            {
-                "provider": "gemini",
-                "configured": False,
-                "valid": False,
-                "last_tested": None,
-                "error": None
-            }
-        ]
-    except Exception as e:
-        logger.error(f"Failed to get API key statuses: {str(e)}")
-        raise HTTPException(status_code=500, detail="Failed to get API key statuses")
-
-@app.post("/api/chat/conversation")
-async def handle_conversation(
-    request: Dict[str, Any],
-    user_data: Dict = Depends(get_current_user)
-):
-    """Handle conversational queries with RAG"""
-    if not conversational_rag:
-        raise HTTPException(status_code=500, detail="Conversational system not available")
-    
-    try:
-        message = request.get("message")
-        context_data = request.get("context", {})
-        conversation_history = request.get("conversation_history", [])
-        use_company_keys = request.get("use_company_keys", True)
-        
-        if not message:
-            raise HTTPException(status_code=400, detail="Message is required")
-        
-        # Create conversation context
-        context = ConversationContext(
-            products=context_data.get("products", []),
-            summary=context_data.get("summary", {}),
-            insights=context_data.get("insights", []),
-            platform=context_data.get("platform", "unknown"),
-            tool=context_data.get("tool", "unknown"),
-            total_products=context_data.get("total_products", 0),
-            country="unknown",
-            timestamp=datetime.now().isoformat()
-        )
-        
-        result = await conversational_rag.process_conversation(
-            user_id=user_data["uid"],
-            message=message,
-            context=context,
-            conversation_history=conversation_history,
-            use_company_keys=use_company_keys
-        )
-        
-        return result
-        
-    except Exception as e:
-        logger.error(f"Conversation handling failed: {str(e)}")
-        raise HTTPException(status_code=500, detail=f"Conversation failed: {str(e)}")
-
-@app.get("/api/system/health")
-async def system_health_check():
-    """Health check for all system components"""
-    health_status = {
-        "timestamp": datetime.now().isoformat(),
-        "components": {
+@app.get("/health")
+async def health_check():
+    """System health check"""
+    return {
+        "status": "healthy",
+        "services": {
             "firebase": db is not None,
-            "api_key_manager": api_key_manager is not None,
-            "bright_data_integration": bright_data_integration is not None,
-            "conversational_rag": conversational_rag is not None
-        }
+            "gemini": bool(os.getenv("GEMINI_API_KEY")),
+            "anthropic": bool(os.getenv("ANTHROPIC_API_KEY")),
+            "bright_data": bool(os.getenv("BRIGHT_DATA_API_KEY"))
+        },
+        "timestamp": datetime.now().isoformat()
     }
-    
-    if bright_data_integration:
-        try:
-            bright_data_health = await bright_data_integration.health_check()
-            health_status["bright_data"] = bright_data_health
-        except Exception as e:
-            health_status["bright_data"] = {"status": "unhealthy", "error": str(e)}
-    
-    overall_health = all(health_status["components"].values())
-    health_status["status"] = "healthy" if overall_health else "degraded"
-    
-    return health_status
 
 if __name__ == "__main__":
     import uvicorn
