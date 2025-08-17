@@ -1,0 +1,95 @@
+
+
+# FastAPI and web framework dependencies
+fastapi
+uvicorn[standard]
+python-multipart
+python-dotenv
+
+# Firebase Admin SDK
+firebase-admin
+
+# LangChain and AI dependencies
+langchain
+langchain-openai
+
+langchain-mcp-adapters
+langgraph
+langgraph-supervisor
+
+# Agentic RAG System Dependencies
+pydantic-ai
+openai
+
+# Anthropic for MCP integration
+anthropic
+
+# Vector Database and Embeddings
+asyncpg
+psycopg2-binary
+sentence-transformers
+pinecone-client
+faiss-cpu
+chromadb
+
+# Knowledge Graph (Neo4j)
+neo4j
+
+# ML and NLP
+torch
+transformers
+numpy
+scikit-learn
+
+# Image processing for YouTube verification
+Pillow
+
+# Google Cloud Vision (for production image recognition)
+google-cloud-vision
+
+# Data processing and utilities
+pydantic
+pydantic-settings
+
+# Analytics Platform Dependencies
+pandas
+openpyxl
+pyarrow
+aiohttp
+
+# HTTP client for API calls
+httpx
+aiohttp
+
+# Async support
+asyncio-mqtt
+
+# Logging and monitoring
+structlog
+
+# Security and authentication
+python-jose[cryptography]
+passlib[bcrypt]
+cryptography
+
+# Google AI (Gemini)
+google-generativeai
+langchain-google-genai
+
+# Database and caching
+redis
+motor
+
+# Testing
+pytest
+pytest-asyncio
+httpx
+
+# Development tools
+black
+isort
+flake8
+mypy
+
+# Production deployment
+gunicorn
